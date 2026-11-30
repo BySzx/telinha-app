@@ -696,3 +696,21 @@ body:not(.in-room) .toast { bottom: 24px; }
 .option.check.removed .label b { text-decoration: line-through; text-decoration-color: rgba(255, 95, 109, .7); color: rgba(255, 255, 255, .6); }
 .option.check.removed .label small { color: var(--red); }
 .options-empty { padding: 6px 4px; font-size: 12.5px; color: rgba(255, 255, 255, .45); }
+
+.link-banner {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  z-index: 60;
+  transform: translateX(-50%);
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #1a1206;
+  font-weight: 700;
+  font-size: 13px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  animation: link-pulse 0.9s ease-in-out infinite alternate;
+}
+@keyframes link-pulse { to { opacity: 0.6; } }
