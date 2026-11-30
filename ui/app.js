@@ -112,28 +112,108 @@ $('#lobbyForm').addEventListener('submit', (ev) => {
   enter(parseRoom($('#roomInput').value));
 });
 
-async function join() {
+const PING_EVERY_MS = 20_000;
+const PONG_TIMEOUT_MS = 12_000;
+const STALE_PEER_MS = 40_000;
+let myToken = null;
+let leaving = false;
+let pingSentAt = 0;
+let keepaliveTimer = null;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+
+async function loadConfig() {
   const config = await fetch(`${SERVER}/config`)
     .then((r) => r.json())
     .catch(() => {
       throw new Error('Servidor fora do ar. Tenta de novo em alguns segundos (ele pode estar acordando).');
     });
   iceServers = config.iceServers;
+}
 
-  ws = new WebSocket(WS_URL);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error('Não foi possível conectar ao servidor.')), { once: true });
+async function join() {
+  await loadConfig();
+  await openSocket();
+}
+
+function openSocket() {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(WS_URL);
+    ws = socket;
+    socket.addEventListener(
+      'open',
+      () => {
+        const resume = myId && myToken ? { id: myId, token: myToken } : undefined;
+        const wantSfu = resume ? mode === 'sfu' : typeof RTCRtpSender !== 'undefined';
+        socket.send(JSON.stringify({ t: 'join', room: roomId, name: myName, state: myState(), sfu: wantSfu, resume }));
+        resolve();
+      },
+      { once: true },
+    );
+    socket.addEventListener('message', (ev) => {
+      if (ws !== socket) return;
+      pingSentAt = 0;
+      onServerMessage(JSON.parse(ev.data));
+    });
+    socket.addEventListener('close', () => {
+      if (ws !== socket) return;
+      ws = null;
+      reject(new Error('Não foi possível conectar ao servidor.'));
+      connectionLost();
+    });
   });
+}
 
-  ws.addEventListener('message', (ev) => onServerMessage(JSON.parse(ev.data)));
-  ws.addEventListener('close', () => {
-    if (!myId) return;
-    for (const id of [...peers.keys()]) removePeer(id);
-    toast('Desconectado do servidor. Saia e entre de novo.', 8000);
-  });
+function startKeepalive() {
+  clearInterval(keepaliveTimer);
+  pingSentAt = 0;
+  keepaliveTimer = setInterval(() => {
+    if (pingSentAt && Date.now() - pingSentAt > PONG_TIMEOUT_MS) {
+      const dead = ws;
+      ws = null;
+      dead?.close();
+      connectionLost();
+      return;
+    }
+    if (!pingSentAt) {
+      pingSentAt = Date.now();
+      send({ t: 'ping' });
+    }
+  }, PING_EVERY_MS);
+}
 
-  send({ t: 'join', room: roomId, name: myName, state: myState(), sfu: typeof RTCRtpSender !== 'undefined' });
+function connectionLost() {
+  clearInterval(keepaliveTimer);
+  if (leaving || !myId || reconnectTimer) return;
+  setLinkBanner(true);
+  const delay = Math.min(500 * 2 ** reconnectAttempt, 8000) + Math.random() * 500;
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(reconnect, delay);
+}
+
+async function reconnect() {
+  reconnectTimer = null;
+  if (leaving || ws) return;
+  try {
+    await loadConfig();
+    for (const peer of peers.values()) {
+      try {
+        peer.pc?.setConfiguration({ ...peer.pc.getConfiguration(), iceServers });
+      } catch {}
+    }
+  } catch {}
+  openSocket().catch(() => {});
+}
+
+window.addEventListener('online', () => {
+  if (!myId || leaving || ws) return;
+  clearTimeout(reconnectTimer);
+  reconnectAttempt = 0;
+  reconnect();
+});
+
+function setLinkBanner(on) {
+  $('#linkBanner').hidden = !on;
 }
 
 function send(msg) {
@@ -150,19 +230,45 @@ function myState() {
 
 function onServerMessage(msg) {
   switch (msg.t) {
-    case 'welcome':
+    case 'welcome': {
+      const resumed = myId !== null;
+      const sameId = msg.id === myId;
       myId = msg.id;
-      mode = msg.mode === 'sfu' ? 'sfu' : 'p2p';
-      if (mode === 'sfu') startSfu();
-      enterRoom();
-      for (const info of msg.peers) createPeer(info);
+      myToken = typeof msg.token === 'string' ? msg.token : null;
+      reconnectAttempt = 0;
+      setLinkBanner(false);
+      startKeepalive();
+      const nextMode = msg.mode === 'sfu' ? 'sfu' : 'p2p';
+      if (!resumed) {
+        mode = nextMode;
+        if (mode === 'sfu') startSfu();
+        enterRoom();
+      } else {
+        toast('Reconectado!', 2000);
+        if (!sameId) for (const id of [...peers.keys()]) removePeer(id);
+        if (mode === 'sfu' && nextMode === 'p2p') switchToP2p();
+        else if (mode === 'sfu') restartSfu();
+      }
+      const listed = new Set();
+      for (const info of msg.peers) {
+        listed.add(info.id);
+        upsertPeer(info);
+      }
+      for (const peer of peers.values()) {
+        if (!listed.has(peer.id)) markStale(peer);
+        else if (resumed) healPeer(peer);
+      }
       updateCounters();
       break;
-    case 'joined':
-      createPeer(msg.peer);
+    }
+    case 'joined': {
+      const known = peers.has(msg.peer.id);
+      const peer = upsertPeer(msg.peer);
+      if (known) healPeer(peer);
       updateCounters();
-      toast(`${msg.peer.name} entrou na sala`, 2500);
+      if (!known) toast(`${msg.peer.name} entrou na sala`, 2500);
       break;
+    }
     case 'left': {
       const name = peers.get(msg.id)?.name;
       removePeer(msg.id);
@@ -223,11 +329,44 @@ function createPeer(info) {
     queue: Promise.resolve(),
     screenTx: [],
     tile: null,
+    stale: null,
+    iceTimer: null,
   };
   peers.set(peer.id, peer);
   if (mode === 'p2p') attachPc(peer);
   else if (sfuStreams.has(peer.id)) showRemoteTile(peer, sfuStreams.get(peer.id));
   return peer;
+}
+
+function upsertPeer(info) {
+  const peer = peers.get(info.id);
+  if (!peer) return createPeer(info);
+  clearTimeout(peer.stale);
+  peer.stale = null;
+  peer.name = info.name;
+  const prevScreen = peer.state.screen;
+  peer.state = info.state;
+  if (mode === 'p2p' && prevScreen && prevScreen !== info.state.screen) removeRemoteTile(peer);
+  return peer;
+}
+
+function markStale(peer) {
+  if (peer.stale) return;
+  peer.stale = setTimeout(() => {
+    if (peers.get(peer.id) !== peer) return;
+    removePeer(peer.id);
+    updateCounters();
+  }, STALE_PEER_MS);
+}
+
+function healPeer(peer) {
+  const { pc } = peer;
+  if (!pc || pc.signalingState === 'closed') return;
+  if (pc.signalingState === 'have-local-offer' && pc.localDescription) {
+    signal(peer.id, { description: pc.localDescription });
+  } else if (pc.remoteDescription && pc.connectionState !== 'connected') {
+    pc.restartIce();
+  }
 }
 
 const sfuStreams = new Map();
@@ -250,6 +389,14 @@ function startSfu() {
       for (const peer of peers.values()) updateTileStatus(peer);
     },
   });
+}
+
+async function restartSfu() {
+  sfu?.close();
+  sfuStreams.clear();
+  for (const peer of peers.values()) removeRemoteTile(peer);
+  startSfu();
+  if (screenStream) await sfu.publish(screenStream, QUALITIES[qualityKey], codecPrefs).catch((err) => console.warn(err));
 }
 
 function switchToP2p() {
@@ -288,7 +435,13 @@ function attachPc(peer) {
   };
 
   pc.onconnectionstatechange = () => {
+    clearTimeout(peer.iceTimer);
     if (pc.connectionState === 'failed') pc.restartIce();
+    else if (pc.connectionState === 'disconnected') {
+      peer.iceTimer = setTimeout(() => {
+        if (pc.connectionState === 'disconnected') pc.restartIce();
+      }, 4000);
+    }
     updateTileStatus(peer);
   };
 
@@ -318,6 +471,8 @@ async function handleSignal(peer, { description, candidate }) {
 function removePeer(id) {
   const peer = peers.get(id);
   if (!peer) return;
+  clearTimeout(peer.stale);
+  clearTimeout(peer.iceTimer);
   peer.pc?.close();
   removeRemoteTile(peer);
   peers.delete(id);
@@ -917,14 +1072,20 @@ $('#copyLink').addEventListener('click', async () => {
 });
 
 $('#leave').addEventListener('click', () => {
+  leaving = true;
   stopShare();
+  send({ t: 'leave' });
   for (const id of [...peers.keys()]) removePeer(id);
   myId = null;
   ws?.close();
   location.reload();
 });
 
-window.addEventListener('beforeunload', () => ws?.close());
+window.addEventListener('beforeunload', () => {
+  leaving = true;
+  send({ t: 'leave' });
+  ws?.close();
+});
 
 const ICONS = {
   volume: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
