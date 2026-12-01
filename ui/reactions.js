@@ -8,11 +8,12 @@ const IMAGES = { ...REACTION_IMAGES, ...STICKERS };
 
 let layer = null;
 let lastSent = 0;
+let faceOn = false;
 
 export const isValidReaction = (key) =>
   typeof key === 'string' && (EMOJIS.includes(key) || Object.hasOwn(IMAGES, key));
 
-export function initReactions(onSend) {
+export function initReactions(onSend, { faceAvailable = false } = {}) {
   const button = document.getElementById('reactBtn');
   const picker = document.getElementById('reactPicker');
 
@@ -20,9 +21,27 @@ export function initReactions(onSend) {
     const now = Date.now();
     if (now - lastSent < SEND_INTERVAL_MS) return;
     lastSent = now;
-    onSend(key);
-    showReaction('Você', key);
+    onSend(key, faceOn);
+    if (!faceOn) showReaction('Você', key);
   };
+
+  if (faceAvailable) {
+    try { faceOn = localStorage.getItem('faceReact') === '1'; } catch {}
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'face-toggle';
+    const sync = () => {
+      toggle.classList.toggle('on', faceOn);
+      toggle.textContent = faceOn ? '📷 Reagindo com a sua cara' : '📷 Reagir com a minha cara';
+    };
+    toggle.addEventListener('click', () => {
+      faceOn = !faceOn;
+      try { localStorage.setItem('faceReact', faceOn ? '1' : '0'); } catch {}
+      sync();
+    });
+    sync();
+    picker.prepend(toggle);
+  }
 
   for (const emoji of EMOJIS) {
     picker.append(pickerButton(emoji, emoji, () => pick(emoji)));
@@ -54,7 +73,7 @@ export function initReactions(onSend) {
   });
 }
 
-export function showReaction(name, key) {
+export function showReaction(name, key, frames = null) {
   if (!isValidReaction(key)) return;
 
   const host = document.fullscreenElement ?? document.body;
@@ -74,7 +93,29 @@ export function showReaction(name, key) {
 
   const image = IMAGES[key];
   let visual;
-  if (image) {
+  if (frames?.length) {
+    visual = document.createElement('span');
+    visual.className = 'reaction-face';
+    const face = document.createElement('img');
+    face.alt = '';
+    let i = 0;
+    face.src = frames[0];
+    const timer = setInterval(() => {
+      i = (i + 1) % frames.length;
+      face.src = frames[i];
+    }, 160);
+    item.addEventListener('animationend', () => clearInterval(timer), { once: true });
+    const badge = document.createElement('span');
+    badge.className = 'reaction-badge';
+    if (image) {
+      const img = document.createElement('img');
+      img.src = image.src;
+      img.alt = image.label;
+      badge.append(img);
+    } else badge.textContent = key;
+    visual.append(face, badge);
+    item.style.animationDuration = '4.4s';
+  } else if (image) {
     visual = document.createElement('img');
     visual.src = image.src;
     visual.alt = image.label;

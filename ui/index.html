@@ -14,6 +14,7 @@
     <div class="brand" data-tauri-drag-region>
       <span class="eyes eyes-look" style="--ew:5px;--eh:8px;--eg:5px;--ec:#f5f5f6;--amp:1.5px"><span class="eyes-in"><i class="eye"></i><i class="eye"></i></span></span>
       <span class="label" data-tauri-drag-region>TELINHA</span>
+      <span id="headerVersion" class="header-version mono" data-tauri-drag-region></span>
       <span class="room-info" data-tauri-drag-region>
         <span class="sep"></span>
         <span class="live-dot"></span>
@@ -34,6 +35,7 @@
   </header>
 
   <main id="lobby" class="lobby v-in">
+    <div class="lobby-wrap">
     <form id="lobbyForm" class="lobby-col" autocomplete="off">
       <span class="eyes eyes-look hero-eyes" style="--ew:16px;--eh:26px;--eg:16px;--ec:#f5f5f6;--amp:5px"><span class="eyes-in"><i class="eye"></i><i class="eye"></i></span></span>
       <h1>Bora ver a tela<br><span class="dim">da galera.</span></h1>
@@ -53,6 +55,23 @@
       </div>
       <p id="lobbyError" class="error"></p>
     </form>
+
+    <section class="fixed-rooms">
+      <div class="section-head">
+        <span class="label">SALAS FIXAS</span>
+        <span class="head-actions">
+          <button type="button" id="lobbyClips" class="pill-sm native-only">✂ Meus clipes</button>
+          <button type="button" id="newFixed" class="pill-sm">+ Nova sala fixa</button>
+        </span>
+      </div>
+      <form id="fixedForm" class="join-row" autocomplete="off" hidden>
+        <input id="fixedName" class="input" maxlength="32" placeholder="Nome da sala (ex: a casa)">
+        <button type="submit" class="btn btn-white">Criar</button>
+      </form>
+      <ul id="fixedList" class="fixed-list"></ul>
+      <p id="fixedEmpty" class="fixed-empty">Crie uma sala fixa e mande o convite pra galera. Ela fica salva aqui, com quem está dentro e quem está ao vivo.</p>
+    </section>
+    </div>
     <span id="version" class="version mono"></span>
   </main>
 
@@ -82,6 +101,58 @@
         </button>
         <div id="reactPicker" class="pop react-picker" hidden></div>
       </div>
+      <div class="pop-wrap">
+        <button type="button" id="funBtn" class="dock-item" aria-expanded="false" title="Roleta, enquete e apostas">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 8h.01M16 8h.01M12 12h.01M8 16h.01M16 16h.01"/></svg>
+          <span class="dock-label">ZOEIRA</span>
+        </button>
+        <div id="funPop" class="pop fun-pop" hidden>
+          <button type="button" id="rouletteBtn" class="fun-roulette">🎡 Roleta: quem transmite agora?</button>
+          <div class="fun-tabs">
+            <button type="button" data-tab="poll" class="on">📊 Enquete</button>
+            <button type="button" data-tab="bet" class="bets-only">🎲 Aposta</button>
+            <button type="button" data-tab="duel" class="bets-only">⚔️ Duelo</button>
+            <button type="button" data-tab="rank" class="bets-only">💰 Pontos</button>
+          </div>
+          <form id="pollForm" class="fun-pane" data-pane="poll" autocomplete="off">
+            <input id="pollQ" class="input" maxlength="80" placeholder="Pergunta (ex: qual arma ele compra?)">
+            <div id="pollOptions" class="fun-opts">
+              <input class="input" maxlength="24" placeholder="Opção 1">
+              <input class="input" maxlength="24" placeholder="Opção 2">
+            </div>
+            <div class="fun-row">
+              <button type="button" id="pollAdd" class="pill-sm">+ opção</button>
+              <button type="submit" class="btn btn-white">Lançar (10s)</button>
+            </div>
+          </form>
+          <form id="betForm" class="fun-pane" data-pane="bet" autocomplete="off" hidden>
+            <input id="betQ" class="input" maxlength="80" placeholder="Ex: ele morre nos próximos 30s?">
+            <div class="fun-opts two">
+              <input id="betA" class="input" maxlength="24" value="Sim" placeholder="Opção A">
+              <input id="betB" class="input" maxlength="24" value="Não" placeholder="Opção B">
+            </div>
+            <div class="fun-row">
+              <span class="hint">Aberta por 30s. Você decide quem ganhou.</span>
+              <button type="submit" class="btn btn-white">Abrir</button>
+            </div>
+          </form>
+          <form id="duelForm" class="fun-pane" data-pane="duel" hidden>
+            <div class="fun-opts two">
+              <select id="duelA" class="input"></select>
+              <select id="duelB" class="input"></select>
+            </div>
+            <div class="fun-row">
+              <span class="hint">Telas lado a lado e a sala aposta.</span>
+              <button type="submit" class="btn btn-white">Começar</button>
+            </div>
+          </form>
+          <div class="fun-pane" data-pane="rank" hidden>
+            <div class="wallet-line"><span class="label">SEUS PONTOS</span><strong id="betBalance" class="mono">—</strong></div>
+            <ol id="betBoard" class="bet-board"></ol>
+            <p class="hint">Todo mundo ganha 1.000 pontos por semana em cada sala.</p>
+          </div>
+        </div>
+      </div>
       <button type="button" id="copyLink" class="dock-item" title="Copiar link">
         <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
         <span class="dock-label">COPIAR LINK</span>
@@ -93,6 +164,14 @@
         <svg class="ic-start" viewBox="0 0 24 24"><path d="m9 10 3-3 3 3M12 13V7"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4M8 21h8"/></svg>
         <svg class="ic-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
         <span id="shareLabel">Compartilhar tela</span>
+      </button>
+      <button type="button" id="panicBtn" class="dock-item" title="Esconder minha tela (Ctrl+Alt+H)" hidden>
+        <svg viewBox="0 0 24 24"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.4 10.4 0 0 1 12 5c7 0 10 7 10 7a13 13 0 0 1-1.67 2.68M6.61 6.61A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.39-1.61M2 2l20 20"/></svg>
+        <span class="dock-label">ESCONDER</span>
+      </button>
+      <button type="button" id="clipsBtn" class="dock-item native-only" title="Seus clipes">
+        <svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/></svg>
+        <span class="dock-label">CLIPES</span>
       </button>
       <button type="button" id="leave" class="dock-item danger" title="Sair da sala">
         <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
@@ -107,7 +186,15 @@
         <h2>Compartilhar tela</h2>
       </div>
 
-      <section>
+      <section class="native-only">
+        <span class="label">O QUE TRANSMITIR</span>
+        <div id="modeChips" class="chips">
+          <button type="button" class="chip selected" data-mode="screen">🖥️ Tela</button>
+          <button type="button" class="chip" data-mode="radio">📻 Só áudio (rádio)</button>
+        </div>
+      </section>
+
+      <section id="qualitySection">
         <span class="label">QUALIDADE</span>
         <div id="qualityChips" class="chips"></div>
         <p id="uploadHint" class="hint"></p>
@@ -129,6 +216,21 @@
         <button type="submit" class="btn btn-white">Escolher tela</button>
       </div>
     </form>
+  </div>
+
+  <div id="clipsBackdrop" class="backdrop" hidden>
+    <section class="sheet clips-sheet">
+      <div class="sheet-head">
+        <h2>Seus clipes</h2>
+        <span class="head-actions">
+          <button type="button" id="clipsFolder" class="pill-sm">Abrir pasta</button>
+          <button type="button" id="clipsClose" class="pill-sm">Fechar</button>
+        </span>
+      </div>
+      <video id="clipPlayer" class="clip-player" controls playsinline hidden></video>
+      <div id="clipsGrid" class="clips-grid"></div>
+      <p id="clipsEmpty" class="hint">Nenhum clipe ainda. Aperte ✂ numa tela ou Ctrl+Alt+C pra salvar os últimos 30 segundos.</p>
+    </section>
   </div>
 
   <div id="toast" class="toast" hidden></div>

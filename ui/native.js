@@ -87,3 +87,30 @@ export async function installUpdate(update, onProgress) {
   });
   await tauri.process.relaunch();
 }
+
+export async function watchState() {
+  return tauri?.core ? tauri.core.invoke('watch_state') : true;
+}
+
+export function nudgeWindow() {
+  if (tauri?.core) tauri.core.invoke('nudge').catch(() => {});
+}
+
+export function onHotkey(handler) {
+  tauri?.event?.listen('hotkey', (ev) => handler(ev.payload)).catch(() => {});
+}
+
+export const clipsAvailable = Boolean(tauri?.core);
+
+export async function saveClipFile(name, ext, blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return tauri.core.invoke('save_clip', bytes, { headers: { 'x-clip-name': name, 'x-clip-ext': ext } });
+}
+
+export async function listClips() {
+  const clips = await tauri.core.invoke('list_clips');
+  return clips.map((c) => ({ ...c, url: tauri.core.convertFileSrc(c.path), thumbUrl: c.thumb ? tauri.core.convertFileSrc(c.thumb) : null }));
+}
+
+export const deleteClip = (name) => tauri.core.invoke('delete_clip', { name });
+export const openClipsFolder = () => tauri.core.invoke('open_clips_folder');

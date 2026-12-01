@@ -1,8 +1,11 @@
 import { initReactions, showReaction } from './reactions.js';
+import { createLive } from './live.js';
+import { StreamBuffer, playOverlay, recordingSupported } from './recorder.js';
 import { createSfu } from './sfu.js';
-import { isNative, listAudioApps, startNativeAudio, bindWindowControls, appVersion, checkUpdate, installUpdate } from './native.js';
+import { isNative, listAudioApps, startNativeAudio, bindWindowControls, appVersion, checkUpdate, installUpdate, watchState, nudgeWindow, onHotkey, clipsAvailable, saveClipFile, listClips, deleteClip, openClipsFolder } from './native.js';
+import { playPoke, shakeScreen, startThumbs, trackWatching } from './extras.js';
 
-const SERVER = window.TELINHA_SERVER ?? 'https://telinha-xp0y.onrender.com';
+const SERVER = window.TELINHA_SERVER ?? (isNative ? 'https://telinha-xp0y.onrender.com' : location.origin);
 const WS_URL = SERVER.replace(/^http/, 'ws');
 const ROOM_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
@@ -55,20 +58,52 @@ const excludedNames = readList('audioExclude');
 const includedNames = readList('audioInclude');
 let audioApps = [];
 let toastTimer = 0;
+let roomName = null;
+let stopThumbs = null;
+let panic = false;
+let shareMode = 'screen';
+let duel = null;
+const player = loadPlayer();
+const live = createLive({ send: (msg) => send(msg), me: () => myId, openShare: () => openSheet(), toast: (m, ms) => toast(m, ms) });
+live.setPlayer(player.id);
+live.onDuel((players) => {
+  duel = players;
+  updateStage();
+});
+document.body.classList.add(isNative ? 'native' : 'web');
+
+function loadPlayer() {
+  try {
+    const saved = JSON.parse(storage.get('player') ?? 'null');
+    if (/^[0-9a-f-]{36}$/.test(saved?.id) && /^[0-9a-f]{64}$/.test(saved?.secret)) return saved;
+  } catch {}
+  const secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const fresh = { id: crypto.randomUUID(), secret };
+  storage.set('player', JSON.stringify(fresh));
+  return fresh;
+}
+const isWatching = trackWatching(isNative ? watchState : null, () => {
+  if (myId) send({ t: 'state', state: myState() });
+  renderPeople();
+});
 
 bindWindowControls();
 setupUpdates();
 $('#name').value = storage.get('name') ?? '';
 
-function parseRoom(input) {
+function parseInvite(input) {
   const value = input.trim();
   if (!value) return null;
   try {
-    const r = new URL(value).searchParams.get('r');
-    if (r && ROOM_RE.test(r)) return r;
+    const params = new URL(value).searchParams;
+    const r = params.get('r');
+    const n = params.get('n')?.trim().slice(0, 32);
+    if (r && ROOM_RE.test(r)) return { id: r, name: n || null };
   } catch {}
-  return ROOM_RE.test(value) ? value : null;
+  return ROOM_RE.test(value) ? { id: value, name: null } : null;
 }
+
+const inviteLink = (id, name) => `${SERVER}/sala?r=${id}${name ? `&n=${encodeURIComponent(name)}` : ''}`;
 
 function lobbyError(message) {
   const el = $('#lobbyError');
@@ -95,6 +130,8 @@ async function enter(targetRoom) {
   if (!targetRoom) return lobbyError('Código ou link de sala inválido.');
   myName = name;
   roomId = targetRoom;
+  roomName = fixedRooms.find((r) => r.id === targetRoom)?.name ?? null;
+  stopRoomPolling();
   storage.set('name', name);
   document.querySelectorAll('#lobbyForm .btn').forEach((b) => (b.disabled = true));
   $('#lobbyError').textContent = '';
@@ -103,13 +140,184 @@ async function enter(targetRoom) {
   } catch (err) {
     lobbyError(err instanceof Error ? err.message : String(err));
     document.querySelectorAll('#lobbyForm .btn').forEach((b) => (b.disabled = false));
+    startRoomPolling();
   }
 }
 
 $('#createRoom').addEventListener('click', () => enter(randomId()));
 $('#lobbyForm').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  enter(parseRoom($('#roomInput').value));
+  const invite = parseInvite($('#roomInput').value);
+  if (invite?.name) saveFixedRoom(invite);
+  enter(invite?.id ?? null);
+});
+
+const fixedRooms = readFixedRooms();
+const fixedCards = new Map();
+let roomPoll = 0;
+
+function readFixedRooms() {
+  try {
+    const list = JSON.parse(storage.get('fixedRooms') ?? '[]');
+    return Array.isArray(list) ? list.filter((r) => ROOM_RE.test(r?.id) && typeof r.name === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistFixedRooms() {
+  storage.set('fixedRooms', JSON.stringify(fixedRooms));
+}
+
+function saveFixedRoom({ id, name }) {
+  const existing = fixedRooms.find((r) => r.id === id);
+  if (existing) existing.name = name;
+  else fixedRooms.unshift({ id, name });
+  persistFixedRooms();
+  renderFixedRooms();
+}
+
+function removeFixedRoom(id) {
+  const i = fixedRooms.findIndex((r) => r.id === id);
+  if (i < 0) return;
+  fixedRooms.splice(i, 1);
+  persistFixedRooms();
+  renderFixedRooms();
+}
+
+async function copyInvite(id, name) {
+  const link = inviteLink(id, name);
+  try {
+    await navigator.clipboard.writeText(link);
+    toast(`Convite de "${name}" copiado! Manda pra galera.`, 3000);
+  } catch {
+    toast(link, 8000);
+  }
+}
+
+function iconButton(svg, title, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'fixed-icon';
+  btn.title = title;
+  btn.innerHTML = svg;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+
+function renderFixedRooms() {
+  const list = $('#fixedList');
+  $('#fixedEmpty').hidden = fixedRooms.length > 0;
+  for (const [id, card] of fixedCards) {
+    if (!fixedRooms.some((r) => r.id === id)) {
+      card.el.remove();
+      fixedCards.delete(id);
+    }
+  }
+  for (const room of fixedRooms) {
+    let card = fixedCards.get(room.id);
+    if (!card) {
+      const el = document.createElement('li');
+      el.className = 'fixed-card';
+      const thumb = document.createElement('div');
+      thumb.className = 'fixed-thumb';
+      const img = document.createElement('img');
+      img.alt = '';
+      img.hidden = true;
+      const idle = eyes({ w: 7, h: 11, gap: 7, mood: 'look', color: 'rgba(255,255,255,.5)' });
+      const live = document.createElement('span');
+      live.className = 'people-tag fixed-live';
+      live.textContent = 'AO VIVO';
+      live.hidden = true;
+      thumb.append(img, idle, live);
+      const body = document.createElement('div');
+      body.className = 'fixed-body';
+      const title = document.createElement('strong');
+      const status = document.createElement('span');
+      status.className = 'fixed-status';
+      status.textContent = '…';
+      body.append(title, status);
+      const actions = document.createElement('div');
+      actions.className = 'fixed-actions';
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'btn btn-white fixed-go';
+      go.textContent = 'Entrar';
+      go.addEventListener('click', () => enter(room.id));
+      actions.append(
+        go,
+        iconButton(ICONS.invite, 'Copiar convite', () => copyInvite(room.id, room.name)),
+        iconButton(ICONS.trash, 'Remover da lista', () => {
+          removeFixedRoom(room.id);
+          toast(`"${room.name}" saiu da sua lista. Dá pra voltar pelo convite.`, 3000);
+        }),
+      );
+      el.append(thumb, body, actions);
+      card = { el, img, idle, live, title, status };
+      fixedCards.set(room.id, card);
+    }
+    card.title.textContent = room.name;
+    list.append(card.el);
+  }
+}
+
+function updateFixedCard(card, people) {
+  const sharers = people.filter((p) => p.sharing);
+  const shot = sharers.find((p) => p.thumb)?.thumb ?? null;
+  card.el.classList.toggle('busy', people.length > 0);
+  card.live.hidden = sharers.length === 0;
+  card.img.hidden = !shot;
+  card.idle.hidden = !!shot;
+  if (shot && card.img.src !== shot) card.img.src = shot;
+  if (!people.length) card.status.textContent = 'Vazia';
+  else {
+    const names = people.map((p) => p.name);
+    const who = names.length > 3 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ');
+    card.status.textContent = sharers.length ? `${sharers.map((p) => p.name).join(', ')} ao vivo · ${who}` : who;
+  }
+}
+
+async function pollFixedRooms() {
+  if (!fixedRooms.length || document.visibilityState !== 'visible') return;
+  try {
+    const data = await fetch(`${SERVER}/rooms?ids=${fixedRooms.map((r) => r.id).join(',')}`).then((r) => r.json());
+    for (const { id, people } of data) {
+      const card = fixedCards.get(id);
+      if (card && Array.isArray(people)) updateFixedCard(card, people);
+    }
+  } catch {}
+}
+
+function startRoomPolling() {
+  clearInterval(roomPoll);
+  pollFixedRooms();
+  roomPoll = setInterval(pollFixedRooms, 4_000);
+}
+
+function stopRoomPolling() {
+  clearInterval(roomPoll);
+  roomPoll = 0;
+}
+
+$('#newFixed').addEventListener('click', () => {
+  const form = $('#fixedForm');
+  form.hidden = !form.hidden;
+  if (!form.hidden) $('#fixedName').focus();
+});
+
+$('#fixedForm').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const name = $('#fixedName').value.trim().slice(0, 32);
+  if (!name) return;
+  const id = randomId();
+  saveFixedRoom({ id, name });
+  $('#fixedName').value = '';
+  $('#fixedForm').hidden = true;
+  copyInvite(id, name);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (roomPoll && document.visibilityState === 'visible') pollFixedRooms();
 });
 
 const PING_EVERY_MS = 20_000;
@@ -145,7 +353,7 @@ function openSocket() {
       () => {
         const resume = myId && myToken ? { id: myId, token: myToken } : undefined;
         const wantSfu = resume ? mode === 'sfu' : typeof RTCRtpSender !== 'undefined';
-        socket.send(JSON.stringify({ t: 'join', room: roomId, name: myName, state: myState(), sfu: wantSfu, resume }));
+        socket.send(JSON.stringify({ t: 'join', room: roomId, name: myName, state: myState(), sfu: wantSfu, resume, player }));
         resolve();
       },
       { once: true },
@@ -225,7 +433,7 @@ function signal(to, data) {
 }
 
 function myState() {
-  return { screen: screenStream?.id ?? null };
+  return { screen: screenStream?.id ?? null, watching: isWatching(), panic: !!screenStream && panic, radio: !!screenStream && shareMode === 'radio' };
 }
 
 function onServerMessage(msg) {
@@ -282,6 +490,8 @@ function onServerMessage(msg) {
       const prevScreen = peer.state.screen;
       peer.state = msg.state;
       if (mode === 'p2p' && prevScreen && prevScreen !== msg.state.screen) removeRemoteTile(peer);
+      if (peer.state.radio && !peer.tile && peer.lastStream?.getAudioTracks().length) showRemoteTile(peer, peer.lastStream);
+      updateVeil(peer);
       renderPeople();
       break;
     }
@@ -300,21 +510,36 @@ function onServerMessage(msg) {
     case 'react':
       showReaction(msg.name, msg.r);
       break;
+    case 'face':
+      showReaction(msg.name, msg.r, msg.frames);
+      break;
+    case 'replay':
+      playReplay(msg.target, msg.by);
+      break;
+    case 'poke':
+      playPoke();
+      shakeScreen();
+      nudgeWindow();
+      toast(`${msg.name} te cutucou!`, 3000);
+      break;
     case 'error':
       lobbyError(msg.reason === 'full' ? 'Sala cheia (máx. 10).' : 'Dados inválidos.');
       document.querySelectorAll('#lobbyForm .btn').forEach((b) => (b.disabled = false));
       break;
+    default:
+      live.handle(msg);
   }
 }
 
 function enterRoom() {
   $('#lobby').hidden = true;
   $('#room').hidden = false;
-  $('#roomLabel').textContent = roomId;
+  $('#roomLabel').textContent = roomName ?? roomId;
   $('#copyRoom').hidden = false;
   document.body.classList.add('in-room');
   startTintLoop();
-  initReactions((r) => send({ t: 'react', r }));
+  initReactions((r, withFace) => (withFace ? sendFace(r) : send({ t: 'react', r })), { faceAvailable: !!navigator.mediaDevices?.getUserMedia });
+  if (!isNative) history.replaceState(null, '', `/sala?r=${roomId}${roomName ? `&n=${encodeURIComponent(roomName)}` : ''}`);
 }
 
 function createPeer(info) {
@@ -347,6 +572,7 @@ function upsertPeer(info) {
   const prevScreen = peer.state.screen;
   peer.state = info.state;
   if (mode === 'p2p' && prevScreen && prevScreen !== info.state.screen) removeRemoteTile(peer);
+  updateVeil(peer);
   return peer;
 }
 
@@ -431,7 +657,9 @@ function attachPc(peer) {
   };
 
   pc.ontrack = ({ track, streams }) => {
-    if (track.kind === 'video') showRemoteTile(peer, streams[0] ?? new MediaStream([track]));
+    const stream = streams[0] ?? new MediaStream([track]);
+    peer.lastStream = stream;
+    if (track.kind === 'video' || peer.state.radio) showRemoteTile(peer, stream);
   };
 
   pc.onconnectionstatechange = () => {
@@ -481,15 +709,17 @@ function removePeer(id) {
 function showRemoteTile(peer, stream) {
   if (peer.tile?.stream === stream) return;
   removeRemoteTile(peer);
-  peer.tile = makeTile(peer.name, stream, false);
+  peer.tile = makeTile(peer.name, stream, false, peer.id);
   updateTileStatus(peer);
+  updateVeil(peer);
   setTimeout(() => {
     if (peer.tile?.stream === stream && (peer.pc?.connectionState ?? sfu?.state) !== 'connected') {
       peer.tile.status.textContent = 'Sem conexão. Desligue VPN/proxy e tente de novo.';
     }
   }, 15_000);
   stream.addEventListener('removetrack', () => {
-    if (peer.tile?.stream === stream && stream.getVideoTracks().length === 0) removeRemoteTile(peer);
+    if (peer.tile?.stream !== stream) return;
+    if (stream.getVideoTracks().length === 0 && !(peer.state.radio && stream.getAudioTracks().length)) removeRemoteTile(peer);
   });
 }
 
@@ -509,9 +739,10 @@ function removeRemoteTile(peer) {
   peer.tile = null;
 }
 
-function makeTile(label, stream, isLocal) {
+function makeTile(label, stream, isLocal, owner) {
   const el = document.createElement('div');
-  el.className = 'tile';
+  const radio = stream.getVideoTracks().length === 0;
+  el.className = radio ? 'tile radio' : 'tile';
 
   const video = document.createElement('video');
   video.autoplay = true;
@@ -553,6 +784,17 @@ function makeTile(label, stream, isLocal) {
     bar.append(wrap);
   }
 
+  const tile = { el, video, stream, status, statusText, owner, isLocal, radio, buffer: null, label };
+
+  if (!radio && recordingSupported) {
+    tile.buffer = new StreamBuffer(stream, { bitrate: isLocal ? 2_500_000 : 4_000_000 });
+    bar.append(
+      tileButton(ICONS.rewind, 'Voltar a transmissão', () => openDvr(tile)),
+      tileButton(ICONS.replay, 'Replay pra todo mundo (Ctrl+Alt+R)', () => requestReplay(tile)),
+      tileButton(ICONS.scissors, 'Clipar os últimos 30s (Ctrl+Alt+C)', () => saveClip(tile)),
+    );
+  }
+
   const fs = document.createElement('button');
   fs.type = 'button';
   fs.className = 'icon-btn';
@@ -560,10 +802,16 @@ function makeTile(label, stream, isLocal) {
   fs.title = 'Tela cheia';
   bar.append(fs);
 
-  el.append(video, status, bar);
+  const veil = document.createElement('div');
+  veil.className = 'tile-veil';
+  veil.hidden = true;
+  veil.append(eyes({ w: 12, h: 18, gap: 12, mood: 'shut', color: 'rgba(255,255,255,.7)' }), document.createElement('span'));
+  tile.veil = veil;
+
+  el.append(video, status, veil, bar);
+  if (radio) el.insertBefore(radioArt(label), status);
   $('#stage').append(el);
 
-  const tile = { el, video, stream, status, statusText };
   video.addEventListener('click', () => toggleFocus(tile));
   video.addEventListener('dblclick', () => fullscreen(el));
   fs.addEventListener('click', () => fullscreen(el));
@@ -574,6 +822,7 @@ function makeTile(label, stream, isLocal) {
 
 function destroyTile(tile) {
   if (focusedTile === tile) focusedTile = null;
+  tile.buffer?.close();
   tile.video.srcObject = null;
   tile.el.remove();
   updateStage();
@@ -593,8 +842,191 @@ function fullscreen(el) {
 
 function updateStage() {
   const stage = $('#stage');
-  stage.classList.toggle('has-focus', !!focusedTile);
+  const tiles = allTiles();
+  const duelTiles = duel ? duel.map((id) => tiles.find((t) => t.owner === id) ?? null) : null;
+  const duelOn = !!duelTiles?.every(Boolean);
+  stage.classList.toggle('duel', duelOn);
+  for (const tile of tiles) {
+    tile.el.classList.toggle('duel-a', duelOn && tile === duelTiles[0]);
+    tile.el.classList.toggle('duel-b', duelOn && tile === duelTiles[1]);
+  }
+  let vs = $('#duelVs');
+  if (duelOn && !vs) {
+    vs = document.createElement('span');
+    vs.id = 'duelVs';
+    vs.className = 'duel-vs';
+    vs.textContent = 'VS';
+    stage.append(vs);
+  } else if (!duelOn) vs?.remove();
+  stage.classList.toggle('has-focus', !!focusedTile && !duelOn);
   $('#emptyStage').hidden = stage.querySelector('.tile') !== null;
+}
+
+function allTiles() {
+  return [localTile, ...[...peers.values()].map((p) => p.tile)].filter(Boolean);
+}
+
+function tileButton(svg, title, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'icon-btn';
+  btn.innerHTML = svg;
+  btn.title = title;
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
+
+function radioArt(label) {
+  const art = document.createElement('div');
+  art.className = 'radio-art';
+  const bars = document.createElement('span');
+  bars.className = 'eq';
+  for (let i = 0; i < 5; i++) bars.append(document.createElement('i'));
+  const title = document.createElement('strong');
+  title.textContent = label;
+  const tag = document.createElement('span');
+  tag.className = 'people-tag';
+  tag.textContent = 'RÁDIO';
+  art.append(eyes({ w: 14, h: 22, gap: 14, mood: 'look' }), bars, title, tag);
+  return art;
+}
+
+function updateVeil(peer) {
+  const tile = peer.tile;
+  if (!tile?.veil) return;
+  tile.veil.hidden = !peer.state.panic;
+  tile.veil.lastChild.textContent = `${peer.name} escondeu a tela`;
+}
+
+function targetTile() {
+  if (focusedTile) return focusedTile;
+  const remote = [...peers.values()].map((p) => p.tile).find((t) => t && !t.radio);
+  return remote ?? (localTile && !localTile.radio ? localTile : null);
+}
+
+function requestReplay(tile) {
+  if (!tile) return toast('Ninguém transmitindo pra dar replay.', 2500);
+  if ((tile.buffer?.seconds ?? 0) < 3) return toast('Ainda gravando… espera uns segundos.', 2500);
+  send({ t: 'replay', target: tile.isLocal ? myId : tile.owner });
+}
+
+function tileFor(ownerId) {
+  if (ownerId === myId) return localTile;
+  return peers.get(ownerId)?.tile ?? null;
+}
+
+function playReplay(ownerId, by) {
+  const tile = tileFor(ownerId);
+  const clip = tile?.buffer?.exportClip(10);
+  if (!clip) return;
+  playOverlay(tile, clip.blob, { label: `REPLAY · ${by}`, rate: 0.5 });
+}
+
+function openDvr(tile) {
+  const clip = tile.buffer?.exportClip(75);
+  if (!clip || clip.seconds < 3) return toast('Ainda gravando… espera uns segundos.', 2500);
+  playOverlay(tile, clip.blob, { label: `VOLTANDO ${Math.round(clip.seconds)}s`, controls: true, startFromEnd: 15 });
+}
+
+function snapshot(video, width = 480) {
+  return new Promise((resolve) => {
+    if (!video.videoWidth) return resolve(null);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = Math.round((width * video.videoHeight) / video.videoWidth);
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob(resolve, 'image/jpeg', 0.8);
+  });
+}
+
+async function saveClip(tile) {
+  if (!tile) return toast('Ninguém transmitindo pra clipar.', 2500);
+  const clip = tile.buffer?.exportClip(30);
+  if (!clip || clip.seconds < 2) return toast('Ainda gravando… espera uns segundos.', 2500);
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+  const who = (tile.label ?? 'tela').normalize('NFD').replace(/[^A-Za-z0-9]/g, '').slice(0, 20) || 'tela';
+  const name = `${stamp}-${who}`;
+  try {
+    if (clipsAvailable) {
+      await saveClipFile(name, 'mp4', clip.blob);
+      const thumb = await snapshot(tile.video);
+      if (thumb) await saveClipFile(name, 'jpg', thumb);
+      toast(`✂ Clipe de ${Math.round(clip.seconds)}s salvo! Veja em Clipes.`, 3000);
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(clip.blob);
+      a.download = `telinha-${name}.mp4`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+      toast(`✂ Clipe de ${Math.round(clip.seconds)}s baixado.`, 3000);
+    }
+  } catch (err) {
+    toast(`Não deu pra salvar o clipe: ${err}`, 5000);
+  }
+}
+
+async function captureFace() {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240, facingMode: 'user' }, audio: false });
+  try {
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    await video.play();
+    await new Promise((r) => setTimeout(r, 350));
+    const size = 150;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const frames = [];
+    for (let i = 0; i < 6; i++) {
+      const side = Math.min(video.videoWidth, video.videoHeight);
+      ctx.save();
+      ctx.translate(size, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, (video.videoWidth - side) / 2, (video.videoHeight - side) / 2, side, side, 0, 0, size, size);
+      ctx.restore();
+      frames.push(canvas.toDataURL('image/jpeg', 0.7));
+      await new Promise((r) => setTimeout(r, 140));
+    }
+    let total = frames.reduce((n, f) => n + f.length, 0);
+    while (total > 54_000 && frames.length > 2) {
+      frames.splice(1, 1);
+      total = frames.reduce((n, f) => n + f.length, 0);
+    }
+    return frames;
+  } finally {
+    for (const track of stream.getTracks()) track.stop();
+  }
+}
+
+async function sendFace(r) {
+  try {
+    const frames = await captureFace();
+    showReaction('Você', r, frames);
+    send({ t: 'face', r, frames });
+  } catch {
+    toast('Sem acesso à câmera. Mandando a reação normal.', 2500);
+    showReaction('Você', r);
+    send({ t: 'react', r });
+  }
+}
+
+function setPanic(on) {
+  if (!screenStream) on = false;
+  panic = on;
+  for (const track of screenStream?.getVideoTracks() ?? []) track.enabled = !on;
+  $('#panicBtn').classList.toggle('on', on);
+  if (localTile?.veil) {
+    localTile.veil.hidden = !on;
+    localTile.veil.lastChild.textContent = 'Sua tela está escondida pra galera';
+  }
+  send({ t: 'state', state: myState() });
+  if (screenStream) toast(on ? '🙈 Tela escondida. Ninguém está vendo.' : '👀 Tela de volta.', 1800);
 }
 
 function renderQualityChips() {
@@ -792,7 +1224,33 @@ $('#shareSheet').addEventListener('submit', (ev) => {
   startShare();
 });
 
+function nativeAudioSource() {
+  return audioChoice.kind === 'apps'
+    ? { kind: 'apps', pids: chosenApps().map((a) => a.pid) }
+    : { kind: 'system', exclude: audioApps.filter((a) => excludedNames.has(a.name)).map((a) => a.pid), excludeNames: [...excludedNames] };
+}
+
+async function startRadio() {
+  if (audioChoice.kind === 'none') return toast('Pra rádio, escolha de onde vem o áudio.', 3500);
+  try {
+    nativeAudio = await startNativeAudio(nativeAudioSource());
+  } catch (err) {
+    nativeAudio = null;
+    return toast(`Não deu pra capturar o áudio (${err}).`, 6000);
+  }
+  displayStream = null;
+  screenStream = new MediaStream([nativeAudio.track]);
+  send({ t: 'state', state: myState() });
+  for (const peer of peers.values()) addScreenTo(peer);
+  localTile = makeTile(myName, screenStream, true, myId);
+  $('#shareLabel').textContent = 'Parar rádio';
+  $('#share').classList.add('active');
+  $('#panicBtn').hidden = true;
+  updateCounters();
+}
+
 async function startShare() {
+  if (isNative && shareMode === 'radio') return startRadio();
   const q = QUALITIES[qualityKey];
   const wantsBrowserAudio = !isNative && audioChoice.kind === 'browser';
   let display;
@@ -814,10 +1272,7 @@ async function startShare() {
   let audioTracks = display.getAudioTracks();
   if (isNative && audioChoice.kind !== 'none') {
     try {
-      const source = audioChoice.kind === 'apps'
-        ? { kind: 'apps', pids: chosenApps().map((a) => a.pid) }
-        : { kind: 'system', exclude: audioApps.filter((a) => excludedNames.has(a.name)).map((a) => a.pid), excludeNames: [...excludedNames] };
-      nativeAudio = await startNativeAudio(source);
+      nativeAudio = await startNativeAudio(nativeAudioSource());
       audioTracks = [nativeAudio.track];
     } catch (err) {
       nativeAudio = null;
@@ -834,10 +1289,13 @@ async function startShare() {
   if (sfu) await sfu.publish(screenStream, QUALITIES[qualityKey], codecPrefs);
   for (const peer of peers.values()) addScreenTo(peer);
 
-  localTile = makeTile(myName, screenStream, true);
+  localTile = makeTile(myName, screenStream, true, myId);
   startShareStats(localTile);
+  stopThumbs?.();
+  stopThumbs = startThumbs(() => (panic ? null : localTile?.video), (data) => send({ t: 'thumb', data }));
   $('#shareLabel').textContent = 'Parar';
   $('#share').classList.add('active');
+  $('#panicBtn').hidden = false;
   updateCounters();
 }
 
@@ -972,7 +1430,12 @@ function stopShare() {
     peer.screenTx = [];
   }
   sfu?.unpublish();
+  stopThumbs?.();
+  stopThumbs = null;
   screenStream = null;
+  panic = false;
+  $('#panicBtn').hidden = true;
+  $('#panicBtn').classList.remove('on');
   send({ t: 'state', state: myState() });
   clearInterval(statsTimer);
   if (localTile) destroyTile(localTile);
@@ -1008,12 +1471,13 @@ function updateCounters() {
 }
 
 function renderPeople() {
+  const anyoneSharing = !!screenStream || [...peers.values()].some((p) => p.state.screen);
   const rows = [
-    { name: myName, you: true, sharing: !!screenStream },
-    ...[...peers.values()].map((p) => ({ name: p.name, you: false, sharing: !!p.state.screen })),
+    { id: null, name: myName, you: true, sharing: !!screenStream, watching: isWatching() },
+    ...[...peers.values()].map((p) => ({ id: p.id, name: p.name, you: false, sharing: !!p.state.screen, watching: p.state.watching !== false })),
   ];
   $('#peopleList').replaceChildren(
-    ...rows.map(({ name, you, sharing }) => {
+    ...rows.map(({ id, name, you, sharing, watching }) => {
       const li = document.createElement('li');
       const avatar = document.createElement('span');
       avatar.className = 'avatar';
@@ -1034,6 +1498,26 @@ function renderPeople() {
         tag.className = 'people-tag';
         tag.textContent = 'AO VIVO';
         li.append(tag);
+      } else if (anyoneSharing) {
+        const look = eyes({ w: 4, h: 7, gap: 3, mood: watching ? 'look' : 'shut', color: watching ? '#f5f5f6' : 'rgba(255,255,255,.35)' });
+        look.classList.add('watch-eyes');
+        look.title = watching ? 'Olhando' : 'Não está olhando';
+        li.append(look);
+      }
+      if (!you) {
+        const poke = document.createElement('button');
+        poke.type = 'button';
+        poke.className = 'poke-btn';
+        poke.title = `Cutucar ${name}`;
+        poke.innerHTML = ICONS.poke;
+        poke.addEventListener('click', () => {
+          if (poke.classList.contains('sent')) return;
+          send({ t: 'poke', to: id });
+          poke.classList.add('sent');
+          setTimeout(() => poke.classList.remove('sent'), 3000);
+          toast(`Você cutucou ${name}`, 1800);
+        });
+        li.append(poke);
       }
       return li;
     }),
@@ -1062,7 +1546,7 @@ document.addEventListener('keydown', (ev) => {
 $('#share').addEventListener('click', () => (screenStream ? stopShare() : openSheet()));
 
 $('#copyLink').addEventListener('click', async () => {
-  const link = `${SERVER}/?r=${roomId}`;
+  const link = inviteLink(roomId, roomName);
   try {
     await navigator.clipboard.writeText(link);
     toast('Link copiado! Quem não tem o app entra pelo navegador ou baixa em telinha-xp0y.onrender.com/download', 4500);
@@ -1088,6 +1572,12 @@ window.addEventListener('beforeunload', () => {
 });
 
 const ICONS = {
+  rewind: '<svg viewBox="0 0 24 24"><path d="M11 19 2 12l9-7v14zM22 19l-9-7 9-7v14z"/></svg>',
+  replay: '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="m10 9 5 3-5 3z"/></svg>',
+  scissors: '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/></svg>',
+  invite: '<svg viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>',
+  poke: '<svg viewBox="0 0 24 24"><path d="M9 11V5.5a1.5 1.5 0 0 1 3 0V10m0-1.5a1.5 1.5 0 0 1 3 0V11m0-1a1.5 1.5 0 0 1 3 0v4.5a6.5 6.5 0 0 1-6.5 6.5h-.9a6 6 0 0 1-4.6-2.2L4 16a1.6 1.6 0 0 1 2.4-2L9 16"/></svg>',
   volume: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5zM15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
   fullscreen: '<svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
 };
@@ -1178,7 +1668,10 @@ function vivid([r, g, b]) {
 
 async function setupUpdates() {
   const version = await appVersion();
-  if (version) $('#version').textContent = `v${version}`;
+  if (version) {
+    $('#version').textContent = `v${version}`;
+    $('#headerVersion').textContent = `v${version}`;
+  }
   const update = await checkUpdate();
   if (!update) return;
   const btn = $('#updateBtn');
@@ -1210,12 +1703,212 @@ let copyRoomTimer = 0;
 $('#copyRoom').addEventListener('click', async () => {
   const btn = $('#copyRoom');
   try {
-    await navigator.clipboard.writeText(roomId);
+    await navigator.clipboard.writeText(roomName ? inviteLink(roomId, roomName) : roomId);
     btn.classList.add('copied');
     clearTimeout(copyRoomTimer);
     copyRoomTimer = setTimeout(() => btn.classList.remove('copied'), 1600);
-    toast('Código da sala copiado', 2000);
+    toast(roomName ? 'Convite da sala copiado' : 'Código da sala copiado', 2000);
   } catch {
     toast(`Código da sala: ${roomId}`, 6000);
   }
 });
+
+renderFixedRooms();
+startRoomPolling();
+
+function setupFun() {
+  const pop = $('#funPop');
+  const btn = $('#funBtn');
+  const tabs = [...pop.querySelectorAll('.fun-tabs button')];
+  const show = (name) => {
+    for (const tab of tabs) tab.classList.toggle('on', tab.dataset.tab === name);
+    for (const pane of pop.querySelectorAll('.fun-pane')) pane.hidden = pane.dataset.pane !== name;
+    if (name === 'duel') fillDuel();
+  };
+  tabs.forEach((tab) => tab.addEventListener('click', () => show(tab.dataset.tab)));
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    pop.hidden = !pop.hidden;
+    btn.setAttribute('aria-expanded', String(!pop.hidden));
+    if (!pop.hidden && !pop.querySelector('.fun-tabs .on:not([hidden])')) show('poll');
+  });
+  const close = () => {
+    pop.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+  };
+  document.addEventListener('click', (ev) => {
+    if (!pop.hidden && !pop.contains(ev.target)) close();
+  });
+
+  $('#rouletteBtn').addEventListener('click', () => {
+    if (!peers.size) return toast('Precisa de mais gente na sala pra roleta.', 2500);
+    send({ t: 'roulette' });
+    close();
+  });
+
+  $('#pollAdd').addEventListener('click', () => {
+    const box = $('#pollOptions');
+    if (box.children.length >= 4) return;
+    const input = document.createElement('input');
+    input.className = 'input';
+    input.maxLength = 24;
+    input.placeholder = `Opção ${box.children.length + 1}`;
+    box.append(input);
+    input.focus();
+    $('#pollAdd').hidden = box.children.length >= 4;
+  });
+  $('#pollForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (live.pollActive) return toast('Já tem uma enquete rolando.', 2000);
+    const q = $('#pollQ').value.trim();
+    const options = [...$('#pollOptions').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+    if (!q || options.length < 2) return toast('Escreve a pergunta e pelo menos 2 opções.', 2500);
+    send({ t: 'poll-start', q, options });
+    $('#pollQ').value = '';
+    for (const input of $('#pollOptions').querySelectorAll('input')) input.value = '';
+    close();
+  });
+
+  $('#betForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (live.betActive) return toast('Já tem uma aposta aberta.', 2000);
+    const q = $('#betQ').value.trim();
+    const options = [$('#betA').value.trim(), $('#betB').value.trim()];
+    if (!q || options.some((o) => !o)) return toast('Escreve a pergunta e as duas opções.', 2500);
+    send({ t: 'bet-open', kind: 'free', q, options });
+    $('#betQ').value = '';
+    close();
+  });
+
+  const people = () => [{ id: myId, name: `${myName} (você)` }, ...[...peers.values()].map((p) => ({ id: p.id, name: p.name }))];
+  const fillDuel = () => {
+    const list = people();
+    for (const [sel, idx] of [[$('#duelA'), 0], [$('#duelB'), 1]]) {
+      const keep = sel.value;
+      sel.replaceChildren(...list.map((p) => new Option(p.name, p.id)));
+      sel.value = list.some((p) => p.id === keep) ? keep : list[Math.min(idx, list.length - 1)]?.id ?? '';
+    }
+  };
+  $('#duelForm').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (live.betActive) return toast('Já tem uma aposta aberta.', 2000);
+    const players = [$('#duelA').value, $('#duelB').value];
+    if (!players[0] || players[0] === players[1]) return toast('Escolhe duas pessoas diferentes.', 2500);
+    send({ t: 'bet-open', kind: 'duel', players });
+    close();
+  });
+}
+
+function setupPanic() {
+  $('#panicBtn').addEventListener('click', () => setPanic(!panic));
+  document.addEventListener('keydown', (ev) => {
+    if (ev.ctrlKey && ev.altKey && !isNative) {
+      const key = ev.key.toLowerCase();
+      if (key === 'h') setPanic(!panic);
+      else if (key === 'c') saveClip(targetTile());
+      else if (key === 'r') requestReplay(targetTile());
+      else return;
+      ev.preventDefault();
+    }
+  });
+  onHotkey((name) => {
+    if (!myId) return;
+    if (name === 'panic') setPanic(!panic);
+    else if (name === 'clip') saveClip(targetTile());
+    else if (name === 'replay') requestReplay(targetTile());
+  });
+}
+
+function setupModeChips() {
+  const chips = [...document.querySelectorAll('#modeChips .chip')];
+  chips.forEach((chip) => chip.addEventListener('click', () => {
+    shareMode = chip.dataset.mode;
+    for (const c of chips) c.classList.toggle('selected', c === chip);
+    $('#qualitySection').hidden = shareMode === 'radio';
+    $('#shareSheet button[type=submit]').textContent = shareMode === 'radio' ? 'Começar rádio' : 'Escolher tela';
+  }));
+}
+
+async function openClips() {
+  if (!clipsAvailable) return;
+  const backdrop = $('#clipsBackdrop');
+  backdrop.classList.remove('closing');
+  backdrop.hidden = false;
+  await renderClips();
+}
+
+function closeClips() {
+  const backdrop = $('#clipsBackdrop');
+  const player = $('#clipPlayer');
+  player.pause();
+  player.removeAttribute('src');
+  player.hidden = true;
+  backdrop.hidden = true;
+}
+
+async function renderClips() {
+  let clips = [];
+  try {
+    clips = await listClips();
+  } catch (err) {
+    toast(`Não deu pra abrir os clipes: ${err}`, 4000);
+  }
+  $('#clipsEmpty').hidden = clips.length > 0;
+  $('#clipsGrid').replaceChildren(
+    ...clips.map((clip) => {
+      const card = document.createElement('div');
+      card.className = 'clip-card';
+      const thumb = document.createElement(clip.thumbUrl ? 'img' : 'div');
+      thumb.className = 'clip-thumb';
+      if (clip.thumbUrl) thumb.src = clip.thumbUrl;
+      const meta = document.createElement('div');
+      meta.className = 'clip-meta';
+      const when = new Date(clip.created || Date.now());
+      const title = document.createElement('strong');
+      title.textContent = clip.name.split('-').slice(2).join(' ') || 'Clipe';
+      const sub = document.createElement('span');
+      sub.textContent = `${when.toLocaleDateString('pt-BR')} ${when.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} · ${(clip.size / 1_048_576).toFixed(1)} MB`;
+      meta.append(title, sub);
+      const del = tileButton(ICONS.trash, 'Apagar clipe', async () => {
+        if (!confirm('Apagar esse clipe?')) return;
+        await deleteClip(clip.name).catch((err) => toast(String(err), 3000));
+        renderClips();
+      });
+      del.classList.add('clip-del');
+      card.append(thumb, meta, del);
+      card.addEventListener('click', () => {
+        const player = $('#clipPlayer');
+        player.hidden = false;
+        player.src = clip.url;
+        player.play().catch(() => {});
+      });
+      return card;
+    }),
+  );
+}
+
+function setupClips() {
+  if (!clipsAvailable) return;
+  $('#clipsBtn').addEventListener('click', openClips);
+  $('#lobbyClips').addEventListener('click', openClips);
+  $('#clipsClose').addEventListener('click', closeClips);
+  $('#clipsFolder').addEventListener('click', () => openClipsFolder().catch((err) => toast(String(err), 3000)));
+  $('#clipsBackdrop').addEventListener('click', (ev) => {
+    if (ev.target === ev.currentTarget) closeClips();
+  });
+}
+
+function setupWebEntry() {
+  if (isNative) return;
+  const invite = parseInvite(location.href);
+  if (!invite) return;
+  if (invite.name) saveFixedRoom(invite);
+  $('#roomInput').value = invite.name ? inviteLink(invite.id, invite.name) : invite.id;
+  if (!$('#name').value) $('#name').focus();
+}
+
+setupFun();
+setupPanic();
+setupModeChips();
+setupClips();
+setupWebEntry();
